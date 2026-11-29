@@ -8,7 +8,7 @@ Razer Battery Tray — Razer ワイヤレスマウスのバッテリー残量を
   pythonw razer_battery_tray.py          … タスクトレイに常駐（コンソール窓なし）
 
 機能:
-  - マウス型アイコンの水位で残量を表示（20%以下は赤、充電中は稲妻）
+  - マウス型アイコンの水位と数字で残量を表示（20%以下は赤、充電中は稲妻。数字はメニューで非表示にできる）
   - 残量低下（20% / 10%）と充電完了の通知
   - 残量の減り方・増え方から「残り使用時間」「満充電までの時間」を予測
   - 右クリックメニューから Windows 起動時の自動起動をオン/オフ
@@ -20,7 +20,7 @@ Razer Battery Tray — Razer ワイヤレスマウスのバッテリー残量を
   コマンドクラス 0x07 / ID 0x80 がバッテリー残量（0-255）、0x84 が充電状態です。
   Synapse の API は使わず、USB HID で直接問い合わせます（ドライバの入れ替え不要）。
 """
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 import argparse
 import json
@@ -30,13 +30,14 @@ import platform
 import sys
 import threading
 import time
+from functools import lru_cache
 from collections import deque
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import hid  # pip install hidapi
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 # ---------------------------------------------------------------- 設定
 POLL_SECONDS = 60          # 何秒ごとに残量を読むか
@@ -344,7 +345,7 @@ class Notifier:
 
 # ---------------------------------------------------------------- 設定・ログ
 def load_settings() -> dict:
-    settings = {"notify": True}
+    settings = {"notify": True, "show_number": True}
     try:
         settings.update(json.loads(SETTINGS_FILE.read_text(encoding="utf-8")))
     except FileNotFoundError:
@@ -424,10 +425,37 @@ def _taskbar_is_light() -> bool:
         return False
 
 
-def make_icon(pct, charging) -> Image.Image:
-    """マウス型アイコン。中の水位が残量。256px で描いて 64px に縮小し、輪郭をなめらかにする"""
+# 数字用のフォント。小さいアイコンでも潰れないよう、太いものから順に試す（Windows は fonts フォルダから探される）
+FONT_CANDIDATES = ("seguibl.ttf", "segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf")
+
+
+@lru_cache(maxsize=16)
+def _number_font(text: str, max_w: int, max_h: int):
+    """text が max_w × max_h に収まる一番大きいフォント"""
+    probe = ImageDraw.Draw(Image.new("L", (1, 1)))
+    for name in FONT_CANDIDATES:
+        try:
+            ImageFont.truetype(name, 10)
+        except OSError:
+            continue
+        for px in range(260, 20, -4):
+            font = ImageFont.truetype(name, px)
+            l, t, r, b = probe.textbbox((0, 0), text, font=font)
+            if r - l <= max_w and b - t <= max_h:
+                return font
+        return font
+    try:
+        return ImageFont.load_default(size=max_h)  # Pillow 10.1 以降
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def make_icon(pct, charging, show_number: bool = True) -> Image.Image:
+    """マウス型アイコン。中の水位が残量で、show_number なら下半分に残量の数字を重ねる。
+    256px で描いて 64px に縮小し、輪郭をなめらかにする"""
     big = 256
-    fg = (40, 40, 40) if _taskbar_is_light() else (255, 255, 255)
+    light = _taskbar_is_light()
+    fg = (40, 40, 40) if light else (255, 255, 255)
     if pct is None:
         fill, outline = None, GRAY
     elif pct <= LOW_THRESHOLD:
@@ -450,13 +478,31 @@ def make_icon(pct, charging) -> Image.Image:
 
     d = ImageDraw.Draw(img)
     d.rounded_rectangle(body, radius, outline=outline, width=18)
-    d.line((128, 10, 128, 96), fill=outline, width=12)            # 左右ボタンの境目
-    d.rounded_rectangle((113, 42, 143, 98), 15, fill=outline)     # ホイール
-    if charging:  # 充電中は稲妻マーク
-        x, y, s = 90, 128, 80
-        d.polygon([(x + 0.55 * s, y), (x + 0.1 * s, y + 0.55 * s), (x + 0.45 * s, y + 0.55 * s),
-                   (x + 0.35 * s, y + s), (x + 0.9 * s, y + 0.4 * s), (x + 0.55 * s, y + 0.4 * s)],
-                  fill=(30, 30, 30))
+
+    def bolt(x, y, s, color, edge=None):
+        pts = [(x + 0.55 * s, y), (x + 0.1 * s, y + 0.55 * s), (x + 0.45 * s, y + 0.55 * s),
+               (x + 0.35 * s, y + s), (x + 0.9 * s, y + 0.4 * s), (x + 0.55 * s, y + 0.4 * s)]
+        if edge:
+            d.line(pts + pts[:1], fill=edge, width=14, joint="curve")
+        d.polygon(pts, fill=color)
+
+    if show_number:
+        if charging:  # 数字があるときは、ホイールの位置に稲妻を出す
+            bolt(86, 8, 86, AMBER, (25, 25, 25))
+        else:
+            d.line((128, 10, 128, 96), fill=outline, width=12)        # 左右ボタンの境目
+            d.rounded_rectangle((113, 42, 143, 98), 15, fill=outline)  # ホイール
+        text = "--" if pct is None else str(pct)
+        font = _number_font(text, 200, 120)
+        l, t, r, b = d.textbbox((0, 0), text, font=font)
+        text_fill = GRAY if pct is None else fg
+        d.text((128 - (r - l) / 2 - l, 178 - (b - t) / 2 - t), text, font=font, fill=text_fill,
+               stroke_width=11, stroke_fill=(255, 255, 255) if light else (25, 25, 25))
+    else:
+        d.line((128, 10, 128, 96), fill=outline, width=12)            # 左右ボタンの境目
+        d.rounded_rectangle((113, 42, 143, 98), 15, fill=outline)     # ホイール
+        if charging:  # 充電中は稲妻マーク
+            bolt(90, 128, 80, (30, 30, 30))
     return img.resize((64, 64), Image.LANCZOS)
 
 
@@ -506,7 +552,7 @@ def run_tray(autostart: bool = False):
     notifier = Notifier()
     mouse = RazerMouse()
     wake, stop = threading.Event(), threading.Event()
-    state = {"status": "取得中…", "ok": None}
+    state = {"status": "取得中…", "ok": None, "last": (None, False)}  # last: 最後に描いた (残量, 充電中)
 
     # フォルダを移動していたら、自動起動の登録パスを今の場所に合わせる
     registered = get_autostart()
@@ -517,7 +563,12 @@ def run_tray(autostart: bool = False):
         except Exception:
             log.warning("自動起動の登録を更新できませんでした", exc_info=True)
 
-    icon = pystray.Icon(APP_NAME, make_icon(None, False), "Razer バッテリー: 取得中…")
+    def draw(pct, charging):
+        state["last"] = (pct, charging)
+        icon.icon = make_icon(pct, charging, settings.get("show_number", True))
+
+    icon = pystray.Icon(APP_NAME, make_icon(None, False, settings.get("show_number", True)),
+                        "Razer バッテリー: 取得中…")
 
     def update():
         reading = mouse.read()
@@ -527,7 +578,7 @@ def run_tray(autostart: bool = False):
                 log.info("マウスが応答しません（未接続またはスリープ中）")
             state["ok"] = False
             state["status"] = "マウス未検出 / スリープ中"
-            icon.icon = make_icon(None, False)
+            draw(None, False)
             icon.title = f"Razer マウスが見つからないか、スリープ中です（{now}）"
         else:
             pct, charging, level = reading
@@ -537,7 +588,7 @@ def run_tray(autostart: bool = False):
             history.add(level, charging)
             time_text = describe_time(history, pct, charging, level)
             state["status"] = f"{pct}%{'（充電中）' if charging else ''} ・ {time_text}"
-            icon.icon = make_icon(pct, charging)
+            draw(pct, charging)
             icon.title = (f"{mouse.name}: {pct}%{'（充電中）' if charging else ''}\n"
                           f"{time_text}\n更新 {now}")[:127]
             for title, body in notifier.check(pct, charging):  # 通知オフでも判定は進める
@@ -567,6 +618,12 @@ def run_tray(autostart: bool = False):
         save_settings(settings)
         log.info("通知: %s", "オン" if settings["notify"] else "オフ")
 
+    def on_toggle_number(_icon, _item):
+        settings["show_number"] = not settings.get("show_number", True)
+        save_settings(settings)
+        draw(*state["last"])  # 次の更新を待たずに描き直す
+        log.info("アイコンの数字: %s", "表示" if settings["show_number"] else "非表示")
+
     def on_toggle_autostart(_icon, _item):
         enable = get_autostart() is None
         try:
@@ -589,6 +646,8 @@ def run_tray(autostart: bool = False):
         pystray.MenuItem(lambda _item: state["status"], lambda _icon, _item: None, enabled=False),
         pystray.MenuItem("今すぐ更新", on_refresh, default=True),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("アイコンに残量の数字を表示", on_toggle_number,
+                         checked=lambda _item: settings.get("show_number", True)),
         pystray.MenuItem("通知を表示", on_toggle_notify, checked=lambda _item: settings.get("notify", True)),
         pystray.MenuItem("Windows 起動時に自動で起動", on_toggle_autostart,
                          checked=lambda _item: get_autostart() is not None),
